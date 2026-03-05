@@ -1,0 +1,102 @@
+import os
+import sys
+import time
+from typing import Dict
+
+from playwright.sync_api import sync_playwright, TimeoutError as PWTimeoutError
+
+# 让脚本能找到 AppAgent 的 scripts 和模型封装
+BASE_DIR = os.path.dirname(os.path.dirname(__file__))  # AppAgent 根目录
+SCRIPTS_DIR = os.path.join(BASE_DIR, "scripts")
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+from model import call_doubao_vision  # 第三步加的函数
+from utils import print_with_color
+
+
+def run_adverify_once(
+    url: str,
+    click_selector: str | None = None,
+    wait_after_click: float = 2.0,
+    out_dir: str = "./pc_adverify_runs",
+) -> Dict:
+    """
+    在 PC 浏览器中对一个 playable 链接执行一次“点击验证”。
+
+    :param url: playable 的完整 URL
+    :param click_selector: 可选，广告区域的 CSS 选择器；不填则默认点中间
+    :param wait_after_click: 点击后等待多少秒再截图
+    :param out_dir: 截图输出目录
+    :return: 字典结果，包含豆包判断和截图路径
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    timestamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    screenshot_path = os.path.join(out_dir, f"screenshot_{timestamp}.png")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 720})
+
+        print_with_color(f"打开网页：{url}", "blue")
+        try:
+            page.goto(url, wait_until="networkidle", timeout=30000)
+        except PWTimeoutError:
+            browser.close()
+            return {"status": "ERROR", "detail": "Page load timeout"}
+
+        # 执行点击
+        try:
+            if click_selector:
+                print_with_color(f"点击元素：{click_selector}", "yellow")
+                elem = page.wait_for_selector(click_selector, timeout=5000)
+                elem.click()
+            else:
+                vp = page.viewport_size or {"width": 1280, "height": 720}
+                x = vp["width"] // 2
+                y = vp["height"] // 2
+                print_with_color(f"点击屏幕中心：({x}, {y})", "yellow")
+                page.mouse.click(x, y)
+        except PWTimeoutError:
+            browser.close()
+            return {"status": "ERROR", "detail": "Click target not found"}
+
+        # 等待一段时间，让页面有机会跳到 Success
+        print_with_color(f"等待 {wait_after_click} 秒后截图...", "yellow")
+        page.wait_for_timeout(wait_after_click * 1000)
+
+        page.screenshot(path=screenshot_path, full_page=True)
+        current_url = page.url
+
+        browser.close()
+
+    print_with_color(f"截图已保存：{screenshot_path}", "green")
+
+    # 调用豆包 Vision 做目标断言
+    print_with_color("调用豆包 Vision 识别是否为 Success 验证页...", "blue")
+    result = call_doubao_vision(screenshot_path)
+
+    passed = (result == "PASS")
+
+    if passed:
+        print_with_color("✅ 测试成功：检测到 Success 验证页", "green")
+    else:
+        print_with_color("❌ 测试失败：未检测到 Success 验证页", "red")
+
+    return {
+        "status": "OK",
+        "doubao_result": result,
+        "pass": passed,
+        "url_after_click": current_url,
+        "screenshot": screenshot_path,
+    }
+
+
+if __name__ == "__main__":
+    # 你可以先直接把测试 URL 写这里
+    test_url = (
+        "https://mmp-cdn.rayjump.com/qatask/t470968/v1/m_en_1678_jVe9mY802_p_an_ty/"
+        "m_en_1678_jVe9mY802_p_an_ty.html?preview=true&itavideo=2&mw_test=0&loading=1"
+    )
+    info = run_adverify_once(test_url)
+    print(info)
